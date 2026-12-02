@@ -1,0 +1,5 @@
+bindings.json
+*.p8
+keys/
+data/
+gorex-relay
