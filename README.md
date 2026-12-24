@@ -57,8 +57,8 @@ DERP_CERT_CACHE       data/derp-certs  autocert cache dir
 DERP_HTTP_ADDR        :80              optional HTTP-01 endpoint (unset: TLS-ALPN-01 only)
 DERP_STUN_ADDR        :3478            STUN on UDP; "off" disables
 DERP_ALLOWED_FILE     data/derp-allowed.json
-DERP_MAX_PER_SOURCE   8                connections per source IP
-DERP_MAX_TOTAL        256              connections in all
+DERP_MAX_PER_SOURCE   64               connections per source IP
+DERP_MAX_TOTAL        1024             connections in all
 ```
 
 Exactly one TLS source is needed: `DERP_HOSTNAME` (autocert; the

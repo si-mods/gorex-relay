@@ -34,7 +34,12 @@ import (
 // derpIdle is how long a non-DERP request may hold one of the limited
 // connections in silence; derpserver sets its own deadlines once a
 // client is its own.
-const derpIdle = 10 * time.Second
+const (
+	derpIdle           = 10 * time.Second
+	derpTCPKeepAlive   = 30 * time.Second
+	derpTCPUserTimeout = 30 * time.Second
+	limitLogInterval   = 10 * time.Second
+)
 
 // derpConfig is the DERP half's configuration, from the environment.
 type derpConfig struct {
@@ -60,8 +65,8 @@ func derpConfigFromEnv() derpConfig {
 		certCache:  envOr("DERP_CERT_CACHE", "data/derp-certs"),
 		stunAddr:   envOr("DERP_STUN_ADDR", ":3478"),
 		httpAddr:   os.Getenv("DERP_HTTP_ADDR"),
-		perSource:  envInt("DERP_MAX_PER_SOURCE", 8),
-		total:      envInt("DERP_MAX_TOTAL", 256),
+		perSource:  envInt("DERP_MAX_PER_SOURCE", 64),
+		total:      envInt("DERP_MAX_TOTAL", 1024),
 	}
 	c.allowedFile, c.allowedSet = os.LookupEnv("DERP_ALLOWED_FILE")
 	if !c.allowedSet {
@@ -130,7 +135,11 @@ func startDERP(cfg derpConfig) (*derpRelay, error) {
 	r.d.SetVerifyClientURL("http://" + vln.Addr().String() + vpath)
 	r.d.SetVerifyClientURLFailOpen(false)
 
-	tln, err := net.Listen("tcp", cfg.listenAddr)
+	lc := net.ListenConfig{
+		KeepAlive: derpTCPKeepAlive,
+		Control:   derpSocketControl,
+	}
+	tln, err := lc.Listen(context.Background(), "tcp", cfg.listenAddr)
 	if err != nil {
 		r.close()
 		return nil, fmt.Errorf("derp: listening on %s: %w", cfg.listenAddr, err)
@@ -320,6 +329,8 @@ type limitListener struct {
 	mu               sync.Mutex
 	per              map[netip.Addr]int
 	conns            map[*limitConn]bool
+	lastLog          atomic.Int64 // last reject log, unix nanoseconds
+	logf             func(string, ...any)
 }
 
 type limitConn struct {
@@ -338,8 +349,11 @@ func (l *limitListener) Accept() (net.Conn, error) {
 		ap, _ := netip.ParseAddrPort(c.RemoteAddr().String())
 		src := ap.Addr().Unmap()
 		l.mu.Lock()
-		if len(l.conns) >= l.total || l.per[src] >= l.perSource {
+		totalCount := len(l.conns)
+		srcCount := l.per[src]
+		if totalCount >= l.total || srcCount >= l.perSource {
 			l.mu.Unlock()
+			l.logRejected(src, srcCount, totalCount)
 			c.Close()
 			continue
 		}
@@ -347,8 +361,23 @@ func (l *limitListener) Accept() (net.Conn, error) {
 		l.per[src]++
 		l.conns[lc] = true
 		l.mu.Unlock()
+		tuneDERPConn(c)
 		return lc, nil
 	}
+}
+
+func (l *limitListener) logRejected(src netip.Addr, srcCount, totalCount int) {
+	now := time.Now().UnixNano()
+	last := l.lastLog.Load()
+	if now-last < int64(limitLogInterval) || !l.lastLog.CompareAndSwap(last, now) {
+		return
+	}
+	fn := l.logf
+	if fn == nil {
+		fn = log.Printf
+	}
+	fn("derp: connection limit reached for %s (per_source=%d/%d total=%d/%d)",
+		src, srcCount, l.perSource, totalCount, l.total)
 }
 
 func (c *limitConn) Close() error {

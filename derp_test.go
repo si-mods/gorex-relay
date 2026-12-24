@@ -2,11 +2,17 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	tskey "tailscale.com/types/key"
 )
@@ -194,4 +200,99 @@ func TestAdmitProbeExactMatchWins(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d, want 200", w.Code)
 	}
+}
+
+func TestDerpConfigDefaults(t *testing.T) {
+	t.Setenv("DERP_MAX_PER_SOURCE", "")
+	t.Setenv("DERP_MAX_TOTAL", "")
+	cfg := derpConfigFromEnv()
+	if cfg.perSource != 64 {
+		t.Fatalf("perSource = %d, want 64", cfg.perSource)
+	}
+	if cfg.total != 1024 {
+		t.Fatalf("total = %d, want 1024", cfg.total)
+	}
+}
+
+func TestLimitListenerLogsAndReleases(t *testing.T) {
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+
+	var mu sync.Mutex
+	var logs []string
+	ll := &limitListener{
+		Listener:  raw,
+		perSource: 2,
+		total:     4,
+		per:       map[netip.Addr]int{},
+		conns:     map[*limitConn]bool{},
+		logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	}
+
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ll.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+
+	addr := raw.Addr().String()
+	c1, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	s1 := <-accepted
+
+	c2, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	s2 := <-accepted
+
+	// 3rd connection from same IP exceeds perSource=2: accepted and immediately closed by limitListener.
+	c3, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	_ = c3.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var buf [1]byte
+	if _, err := c3.Read(buf[:]); err == nil {
+		t.Fatal("3rd connection was not closed")
+	}
+
+	mu.Lock()
+	gotLogs := append([]string(nil), logs...)
+	mu.Unlock()
+	if len(gotLogs) != 1 || !strings.Contains(gotLogs[0], "connection limit reached") {
+		t.Fatalf("logs = %v, want 1 connection limit warning", gotLogs)
+	}
+
+	// Closing one accepted conn releases its slot so a new dial succeeds.
+	s1.Close()
+	c4, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c4.Close()
+	select {
+	case s4 := <-accepted:
+		s4.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("4th connection not accepted after releasing slot")
+	}
+	s2.Close()
 }
